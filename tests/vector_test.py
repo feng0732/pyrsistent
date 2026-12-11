@@ -271,6 +271,76 @@ def test_delete_slice(pvector):
     assert seq.delete(1, -1) == pvector([0, 4])
 
 
+@pytest.mark.parametrize('size', [0, 1, 31, 32, 33, 1023, 1024, 1025, 1055, 1056, 1057, 32768, 32769])
+def test_truncation_preserves_content_across_tail_boundaries(pvector, size):
+    seq = pvector(range(size))
+    for keep in {0, 1, 31, 32, 33, size // 2, max(size - 1, 0), size, size + 5}:
+        assert list(seq[:keep]) == list(range(size))[:keep]
+        assert list(seq.delete(keep, size)) == list(range(size))[:keep]
+    if size:
+        for index in {-1, -2, -32, -33, 0, size - 1}:
+            expected = list(range(size))
+            if not -size <= index < size:
+                continue
+            del expected[index]
+            assert list(seq.delete(index)) == expected
+
+
+def test_truncation_keeps_original_and_allows_further_use(pvector):
+    original = pvector(range(5000))
+    truncated = original[:1000]
+
+    # Original is unaffected
+    assert len(original) == 5000
+    assert original[-1] == 4999
+    assert truncated[-1] == 999
+
+    # Truncated vector remains usable for further updates
+    appended = truncated.append('x')
+    assert appended[-1] == 'x'
+    assert len(appended) == 1001
+
+    updated = truncated.set(10, 'y')
+    assert updated[10] == 'y'
+    assert truncated[10] == 10
+
+    deleted = truncated.delete(0)
+    assert deleted[0] == 1
+    assert truncated[0] == 0
+
+
+def test_repeated_append_and_delete_tail(pvector):
+    seq = pvector(range(70))
+    original = seq
+    for i in range(200):
+        seq = seq.append(i)
+    for i in range(200):
+        seq = seq.delete(-1)
+
+    assert len(seq) == len(original)
+    assert list(seq) == list(original)
+
+
+def test_truncation_does_not_retain_released_versions(pvector):
+    import gc
+    gc.collect()
+    seq = pvector(range(5000))
+    kept = seq[:1000]
+
+    deleted = []
+    for _ in range(1000):
+        seq = seq.delete(-1)
+        deleted.append(seq)
+
+    # The intermediate versions were all released, only the original and the
+    # kept prefix should remain reachable. Sharing must not keep them alive.
+    del deleted
+    gc.collect()
+    assert len(seq) == 4000
+    assert len(kept) == 1000
+    assert kept[999] == 999
+
+
 def test_remove(pvector):
     seq = pvector(range(5))
     assert seq.remove(3) == pvector([0, 1, 2, 4])

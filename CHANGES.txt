@@ -1,6 +1,9 @@
 Revision history
 ----------------
 0.21.0, 2026-01-11
+ * Make truncation of PVectors (deleting the last element, deleting a trailing
+   range and taking a leading slice) O(log32(n)) by sharing the trie structure
+   instead of rebuilding the vector. Previously these operations were O(n).
  * Drop official support for Python 3.8 and 3.9, these versions are no longer part of the test matrix.
  * Add Python 3.13 and 3.14 to test matrix and re-establish test coverage.
  * #307. Improve typing of pmap. Thanks @vthemelis for this!

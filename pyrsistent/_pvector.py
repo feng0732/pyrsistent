@@ -28,6 +28,19 @@ def _index_or_slice(index, stop):
     return slice(index, stop)
 
 
+def _normalize_index(index, count):
+    if not isinstance(index, Integral):
+        raise TypeError("'%s' object cannot be interpreted as an index" % type(index).__name__)
+
+    if index < 0:
+        index += count
+
+    if not 0 <= index < count:
+        raise IndexError("delete index out of range")
+
+    return index
+
+
 class PythonPVector(object):
     """
     Support structure for PVector that implements structural sharing for vectors using a trie.
@@ -54,6 +67,12 @@ class PythonPVector(object):
             # return ourselves, implement those...
             if index.start is None and index.stop is None and index.step is None:
                 return self
+
+            if index.step is None or index.step == 1:
+                start, stop, _ = index.indices(self._count)
+                if start == 0:
+                    # Prefix of the vector, share the trie structure where possible
+                    return self._take(stop)
 
             # This is a bit nasty realizing the whole structure as a list before
             # slicing it but it is the fastest way I've found to date, and it's easy :-)
@@ -314,6 +333,64 @@ class PythonPVector(object):
 
         raise IndexError("Index out of range: %s" % (i,))
 
+    def _take(self, count):
+        """
+        Return a new vector containing the first ``count`` elements.
+
+        Shares the untouched subtrees of the trie with this vector instead of
+        realizing and rebuilding the whole structure. This makes truncation
+        O(log32(n)) rather than O(n).
+        """
+        if count <= 0:
+            return _EMPTY_PVECTOR
+
+        if count >= self._count:
+            return self
+
+        tail_offset = 0 if count < BRANCH_FACTOR else ((count - 1) >> SHIFT) << SHIFT
+        if tail_offset == self._tail_offset:
+            tail = self._tail[:count - tail_offset]
+        else:
+            # At most BRANCH_FACTOR elements, fetch them directly from the trie
+            tail = [self._node_for(self, i)[i & BIT_MASK] for i in range(tail_offset, count)]
+
+        if tail_offset == 0:
+            new_root = []
+            new_shift = SHIFT
+        elif tail_offset == self._tail_offset:
+            new_root = self._root
+            new_shift = self._shift
+        else:
+            new_root = PythonPVector._take_tree(self._root, self._shift, tail_offset)
+            new_shift = self._shift
+
+            # Collapse single-child paths so the tree keeps a minimal height
+            while new_shift > SHIFT and len(new_root) == 1 and new_root[0] is not None:
+                if tail_offset > (1 << new_shift):
+                    break
+                new_root = new_root[0]
+                new_shift -= SHIFT
+
+        return PythonPVector(count, new_shift, new_root, tail)
+
+    @staticmethod
+    def _take_tree(node, level, count):
+        capacity = 1 << (level + SHIFT)
+        if count == 0:
+            return []
+        if count == capacity:
+            return node
+        if level == 0:
+            return list(node[:count])
+
+        child_capacity = 1 << level
+        full_children = count >> level
+        rest = count & (child_capacity - 1)
+        result = list(node[:full_children])
+        if rest:
+            result.append(PythonPVector._take_tree(node[full_children], level - SHIFT, rest))
+        return result
+
     def _create_new_root(self):
         new_shift = self._shift
 
@@ -405,6 +482,19 @@ class PythonPVector(object):
         return self.tolist().count(value)
 
     def delete(self, index, stop=None):
+        if stop is not None:
+            start, stop, _ = slice(index, stop).indices(self._count)
+            if start >= stop:
+                return self
+            if stop == self._count:
+                # Deleting a suffix, keep the leading prefix by sharing the trie
+                return self._take(start)
+        else:
+            index = _normalize_index(index, self._count)
+            if index == self._count - 1:
+                # Deleting the last element, keep the leading prefix
+                return self._take(index)
+
         l = self.tolist()
         del l[_index_or_slice(index, stop)]
         return _EMPTY_PVECTOR.extend(l)

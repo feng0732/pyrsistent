@@ -132,6 +132,8 @@ static VNode* copyNode(VNode* source) {
 
 static PVector* emptyNewPvec(void);
 static PVector* copyPVector(PVector *original);
+static PVector* newPvec(unsigned int count, unsigned int shift, VNode *root);
+static PVector* takePVector(PVector *self, Py_ssize_t n);
 static void extendWithItem(PVector *newVec, PyObject *item);
 
 static PyObject *PVectorEvolver_persistent(PVectorEvolver *);
@@ -774,6 +776,140 @@ static void extendWithItem(PVector *newVec, PyObject *item) {
 }
 
 
+/*
+ Build a new node at the given level that covers exactly the first "count"
+ items of the subtree rooted at "node".
+
+ Subtrees that are covered in full are shared (their node reference count is
+ incremented) while the single partially covered path is copied. This makes
+ truncation of a vector O(log32(n)) and preserves structural sharing with the
+ original vector.
+*/
+static VNode* takeTree(VNode* node, unsigned int level, unsigned int count) {
+  unsigned int i;
+  unsigned long long capacity = 1ULL << (level + SHIFT);
+
+  if (count == 0) {
+    return newNode();
+  }
+
+  if ((unsigned long long)count == capacity) {
+    // Whole subtree is kept, share it
+    INC_NODE_REF_COUNT(node);
+    return node;
+  }
+
+  if (level == 0) {
+    VNode* result = newNode();
+    for (i = 0; i < count; i++) {
+      result->items[i] = node->items[i];
+      Py_XINCREF(result->items[i]);
+    }
+    return result;
+  } else {
+    // Number of items covered by one child subtree at this level
+    unsigned int fullChildren = (unsigned int)(count >> level);
+    unsigned int rest = (unsigned int)(count & ((1ULL << level) - 1));
+    VNode* result = newNode();
+
+    for (i = 0; i < fullChildren; i++) {
+      VNode* child = (VNode*)node->items[i];
+      INC_NODE_REF_COUNT(child);
+      result->items[i] = child;
+    }
+
+    if (rest != 0) {
+      result->items[fullChildren] = takeTree((VNode*)node->items[fullChildren], level - SHIFT, rest);
+    }
+
+    return result;
+  }
+}
+
+/*
+ Return a new vector containing the first n items of self. Returns a new
+ reference to either self or EMPTY_VECTOR when nothing needs to change.
+*/
+static PVector* takePVector(PVector* self, Py_ssize_t n) {
+  Py_ssize_t tailOffset, tailSize, i;
+  unsigned int newShift;
+  VNode* newRoot;
+  VNode* newTail;
+  PVector* result;
+
+  if (n <= 0) {
+    Py_INCREF(EMPTY_VECTOR);
+    return EMPTY_VECTOR;
+  }
+
+  if (n >= (Py_ssize_t)self->count) {
+    Py_INCREF(self);
+    return self;
+  }
+
+  tailOffset = (n < BRANCH_FACTOR) ? 0 : (((n - 1) >> SHIFT) << SHIFT);
+  tailSize = n - tailOffset;
+
+  newTail = newNode();
+  for (i = 0; i < tailSize; i++) {
+    PyObject* obj = _get_item(self, tailOffset + i);
+    Py_XINCREF(obj);
+    newTail->items[i] = obj;
+  }
+
+  if (tailOffset == 0) {
+    // Everything fits in the tail, use a canonical empty root
+    newRoot = newNode();
+    newShift = SHIFT;
+  } else if ((unsigned int)tailOffset == TAIL_OFF(self)) {
+    // Root is unchanged, share it
+    newRoot = self->root;
+    INC_NODE_REF_COUNT(newRoot);
+    newShift = self->shift;
+  } else {
+    newRoot = takeTree(self->root, self->shift, (unsigned int)tailOffset);
+    newShift = self->shift;
+
+    // Collapse single-child paths created by the truncation so that the
+    // resulting vector keeps a minimal height and does not retain a sparse
+    // path down to the new tail. Never go below the minimal shift since the
+    // rest of the implementation relies on it.
+    while(newShift > SHIFT) {
+      unsigned int i;
+      int onlyFirst = 1;
+      for(i = 1; i < BRANCH_FACTOR; i++) {
+        if(newRoot->items[i] != NULL) {
+          onlyFirst = 0;
+          break;
+        }
+      }
+      if(!onlyFirst || (newRoot->items[0] == NULL)) {
+        break;
+      }
+      if((unsigned long long)tailOffset > (1ULL << newShift)) {
+        break;
+      }
+
+      VNode* child = (VNode*)newRoot->items[0];
+      // Transfer ownership of the child from the parent to the vector. The
+      // parent's reference to the child becomes the vector's reference, so no
+      // ref count adjustment is needed, just detach it before freeing the
+      // parent.
+      newRoot->items[0] = NULL;
+      releaseNode(newShift, newRoot);
+      newRoot = child;
+      newShift -= SHIFT;
+    }
+  }
+
+  result = newPvec((unsigned int)n, newShift, newRoot);
+  // Replace the empty tail allocated by newPvec with the constructed one
+  freeNode(result->tail);
+  result->tail = newTail;
+
+  return result;
+}
+
 #define SLICE_CAST
 
 static PyObject *PVector_subscript(PVector* self, PyObject* item) {
@@ -799,12 +935,15 @@ static PyObject *PVector_subscript(PVector* self, PyObject* item) {
     } else if((slicelength == self->count) && (step > 0)) {
       Py_INCREF(self);
       return (PyObject*)self;
+    } else if((start == 0) && (step == 1)) {
+      // Prefix of the vector, share the trie structure where possible
+      return (PyObject*)takePVector(self, stop);
     } else {
       PVector *newVec = copyPVector(EMPTY_VECTOR);
       for (cur=start, i=0; i<slicelength; cur += (size_t)step, i++) {
         extendWithItem(newVec, PVector_get_item(self, cur));
       }
-      
+
       return (PyObject*)newVec;
     }
   } else {
@@ -1014,10 +1153,6 @@ static PyObject* internalDelete(PVector *self, Py_ssize_t index, PyObject *stop_
   PyObject *list;
   PyObject *result;
 
-  if (index < 0) {
-    index += self->count;
-  }
-
   if (stop_obj != NULL) {
     if (PyIndex_Check(stop_obj)) {
       stop = PyNumber_AsSsize_t(stop_obj, PyExc_IndexError);
@@ -1029,13 +1164,49 @@ static PyObject* internalDelete(PVector *self, Py_ssize_t index, PyObject *stop_
       return NULL;
     }
 
+    // Normalize the range following the semantics of "del list[index:stop]"
+    if (index < 0) {
+      index += self->count;
+      if (index < 0) {
+        index = 0;
+      }
+    }
     if (stop < 0) {
       stop += self->count;
+      if (stop < 0) {
+        stop = 0;
+      }
+    }
+    if (index > (Py_ssize_t)self->count) {
+      index = self->count;
+    }
+    if (stop > (Py_ssize_t)self->count) {
+      stop = self->count;
+    }
+
+    if (index >= stop) {
+      // Empty range, nothing to delete
+      Py_INCREF(self);
+      return (PyObject*)self;
+    }
+
+    if (stop == (Py_ssize_t)self->count) {
+      // Deleting a suffix, keep the leading prefix by sharing the trie
+      return (PyObject*)takePVector(self, index);
     }
   } else {
-    if (index < 0 || index >= self->count) {
+    if (index < 0) {
+      index += self->count;
+    }
+
+    if (index < 0 || index >= (Py_ssize_t)self->count) {
       PyErr_SetString(PyExc_IndexError, "delete index out of range");
       return NULL;
+    }
+
+    if (index == (Py_ssize_t)self->count - 1) {
+      // Deleting the last element, keep the leading prefix by sharing the trie
+      return (PyObject*)takePVector(self, index);
     }
 
     stop = index + 1;
@@ -1043,6 +1214,7 @@ static PyObject* internalDelete(PVector *self, Py_ssize_t index, PyObject *stop_
 
   list = PVector_toList(self);
   if(PyList_SetSlice(list, index, stop, NULL) < 0) {
+    Py_DECREF(list);
     return NULL;
   }
 
