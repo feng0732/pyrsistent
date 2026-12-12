@@ -28,19 +28,22 @@ require to be exposed outside of this module.
 static PyTypeObject PVectorType;
 static PyTypeObject PVectorEvolverType;
 
+/*
+ VNodes are first class (GC tracked) objects. This is required for the
+ garbage collector to account for references correctly when a single node is
+ shared between several vectors: each physical node and each of its slots is
+ then visited exactly once per collection, no matter how many vectors share
+ it. Traversing the logical elements of every vector instead over-counts
+ shared elements (leaving cycles uncollected) and re-walks shared sub trees
+ once per version (causing long GC pauses).
+*/
+static PyTypeObject VNodeType;
+
 typedef struct {
-  void *items[BRANCH_FACTOR];
-  unsigned int refCount;
+  PyObject_HEAD
+  void *items[BRANCH_FACTOR];  /* Either VNode* (inner levels) or PyObject* */
+  unsigned int dirty;
 } VNode;
-
-#define NODE_CACHE_MAX_SIZE 1024
-
-typedef struct {
-  unsigned int size;
-  VNode* nodes[NODE_CACHE_MAX_SIZE];
-} vNodeCache;
-
-static vNodeCache nodeCache;
 
 typedef struct {
   PyObject_HEAD
@@ -80,33 +83,49 @@ static PyMemberDef PVector_members[] = {
 #define debug(...)
 // #define debug printf
 
-#define NODE_REF_COUNT(n) ((n)->refCount)
-#define SET_NODE_REF_COUNT(n, c) (NODE_REF_COUNT(n) = (c))
-#define INC_NODE_REF_COUNT(n) (NODE_REF_COUNT(n)++)
-#define DEC_NODE_REF_COUNT(n) (NODE_REF_COUNT(n)--)
+#define NODE_CACHE_MAX_SIZE 1024
+
+/*
+ Nodes that have been deallocated are kept around for reuse since node
+ allocation is very frequent. Cached nodes are untracked by the GC, contain no
+ references and are owned by the cache itself.
+*/
+static VNode* nodeCache[NODE_CACHE_MAX_SIZE];
+static unsigned int nodeCacheSize = 0;
+
+#define NODE_REF_COUNT(n) ((unsigned int)Py_REFCNT((PyObject*)(n)))
+#define INC_NODE_REF_COUNT(n) Py_INCREF((PyObject*)(n))
+#define DEC_NODE_REF_COUNT(n) Py_DECREF((PyObject*)(n))
+
+/* Forward declarations for the node type which is defined further down. */
+static void VNode_dealloc(VNode *node);
+static int VNode_traverse(VNode *node, visitproc visit, void *arg);
+static int VNode_clear(VNode *node);
 
 static VNode* allocNode(void) {
-  if(nodeCache.size > 0) {
-    nodeCache.size--;
-    return nodeCache.nodes[nodeCache.size];
+  VNode *node;
+  if(nodeCacheSize > 0) {
+    node = nodeCache[--nodeCacheSize];
+    memset(node->items, 0x0, sizeof(node->items));
+    node->dirty = 0;
+    Py_SET_REFCNT((PyObject*)node, 1);
+    PyObject_GC_Track((PyObject*)node);
+  } else {
+    node = PyObject_GC_New(VNode, &VNodeType);
+    memset(node->items, 0x0, sizeof(node->items));
+    node->dirty = 0;
+    PyObject_GC_Track((PyObject*)node);
   }
 
-  return PyMem_Malloc(sizeof(VNode));
+  return node;
 }
 
 static void freeNode(VNode *node) {
-  if(nodeCache.size < NODE_CACHE_MAX_SIZE) {
-    nodeCache.nodes[nodeCache.size] = node;
-    nodeCache.size++;
-  } else {
-    PyMem_Free(node);
-  }
+  Py_DECREF((PyObject*)node);
 }
 
 static VNode* newNode(void) {
   VNode* result = allocNode();
-  memset(result, 0x0, sizeof(VNode));
-  SET_NODE_REF_COUNT(result, 1);
   debug("newNode() %p\n", result);
   return result;
 }
@@ -118,15 +137,13 @@ static VNode* copyNode(VNode* source) {
   VNode* result = allocNode();
   debug("copyNode() %p\n", result);
   memcpy(result->items, source->items, sizeof(source->items));
-  
+
   for(i = 0; i < BRANCH_FACTOR; i++) {
-    // TODO-OPT: Any need to go on when the first NULL has been found?
     if(result->items[i] != NULL) {
       INC_NODE_REF_COUNT((VNode*)result->items[i]);
     }
   }
 
-  SET_NODE_REF_COUNT(result, 1);
   return result;
 }
 
@@ -188,33 +205,17 @@ static PyObject* PVector_get_item(PVector *self, Py_ssize_t pos) {
   return obj;  
 }
 
+/* Decrement the reference to a node. This may deallocate the node, in which
+   case it also releases the nodes/elements it refers to. Only used by the
+   vector code, node deallocation itself is handled by the node type. */
 static void releaseNode(int level, VNode *node) {
+  (void)level;
   if(node == NULL) {
     return;
   }
 
-  debug("releaseNode(): node=%p, level=%i, refCount=%i\n", node, level, NODE_REF_COUNT(node));
-
-  int i;
-
+  debug("releaseNode(): node=%p, refCount=%u\n", node, NODE_REF_COUNT(node));
   DEC_NODE_REF_COUNT(node);
-  debug("Refcount when trying to release: %u\n", NODE_REF_COUNT(node));
-  if(NODE_REF_COUNT(node) == 0) {
-    if(level > 0) {
-      for(i = 0; i < BRANCH_FACTOR; i++) {
-        if(node->items[i] != NULL) {
-          releaseNode(level - SHIFT, node->items[i]);
-        }
-      }
-      freeNode(node);
-    } else {
-      for(i = 0; i < BRANCH_FACTOR; i++) {
-         Py_XDECREF(node->items[i]);
-      }
-      freeNode(node);
-    }
-  }
-
   debug("releaseNode(): Done! node=%p!\n", node);
 }
 
@@ -230,13 +231,13 @@ static void PVector_dealloc(PVector *self) {
   if (self->in_weakreflist != NULL) {
     PyObject_ClearWeakRefs((PyObject *) self);
   }
-  
+
   PyObject_GC_UnTrack((PyObject*)self);
   Py_TRASHCAN_BEGIN(self, PVector_dealloc);
 
-  releaseNode(0, self->tail);
-  releaseNode(self->shift, self->root);
-  
+  Py_CLEAR(self->tail);
+  Py_CLEAR(self->root);
+
   PyObject_GC_Del(self);
   Py_TRASHCAN_END;
 }
@@ -426,14 +427,76 @@ static PyObject* PVector_repeat(PVector *self, Py_ssize_t n) {
 }
 
 static int PVector_traverse(PVector *o, visitproc visit, void *arg) {
-    // Naive traverse
-    Py_ssize_t i;
-    for (i = o->count; --i >= 0; ) {
-      Py_VISIT(_get_item(o, i));
-    }
-
+    /* Only the physical nodes are visited. Because nodes are GC tracked and
+       shared between vectors this visits every element exactly once per
+       collection regardless of how many vectors share the same nodes. */
+    Py_VISIT(o->root);
+    Py_VISIT(o->tail);
     return 0;
 }
+
+
+/* Visit the direct references of a single physical node. The GC itself walks
+   the whole graph, visiting each tracked node once, which is what makes shared
+   sub trees cheap to traverse and keeps the reference accounting exact. */
+static int VNode_traverse(VNode *node, visitproc visit, void *arg) {
+  int i;
+  for(i = 0; i < BRANCH_FACTOR; i++) {
+    Py_VISIT((PyObject*)node->items[i]);
+  }
+  return 0;
+}
+
+static int VNode_clear(VNode *node) {
+  int i;
+  for(i = 0; i < BRANCH_FACTOR; i++) {
+    Py_CLEAR(node->items[i]);
+  }
+  return 0;
+}
+
+static void VNode_dealloc(VNode *node) {
+  PyObject_GC_UnTrack((PyObject*)node);
+  Py_TRASHCAN_BEGIN(node, VNode_dealloc);
+
+  (void)VNode_clear(node);
+
+  if(nodeCacheSize < NODE_CACHE_MAX_SIZE) {
+    /* Reuse the storage, keep the node untracked and empty until it is
+       handed out again by allocNode(). */
+    nodeCache[nodeCacheSize++] = node;
+  } else {
+    PyObject_GC_Del(node);
+  }
+
+  Py_TRASHCAN_END;
+}
+
+static PyTypeObject VNodeType = {
+  PyVarObject_HEAD_INIT(NULL, 0)
+  "pvectorc.VNode",                           /* tp_name */
+  sizeof(VNode),                              /* tp_basicsize */
+  0,                                          /* tp_itemsize */
+  (destructor)VNode_dealloc,                  /* tp_dealloc */
+  0,                                          /* tp_print */
+  0,                                          /* tp_getattr */
+  0,                                          /* tp_setattr */
+  0,                                          /* tp_compare */
+  0,                                          /* tp_repr */
+  0,                                          /* tp_as_number */
+  0,                                          /* tp_as_sequence */
+  0,                                          /* tp_as_mapping */
+  0,                                          /* tp_hash */
+  0,                                          /* tp_call */
+  0,                                          /* tp_str */
+  0,                                          /* tp_getattro */
+  0,                                          /* tp_setattro */
+  0,                                          /* tp_as_buffer */
+  Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,    /* tp_flags */
+  "Internal persistent vector trie node",     /* tp_doc */
+  (traverseproc)VNode_traverse,               /* tp_traverse */
+  (inquiry)VNode_clear,                       /* tp_clear */
+};
 
 
 static PyObject* PVector_index(PVector *self, PyObject *args) {
@@ -514,6 +577,10 @@ static PVector* rawCopyPVector(PVector* vector) {
   newVector->root = vector->root;
   newVector->tail = vector->tail;
   newVector->in_weakreflist = NULL;
+  /* The copy owns its own references to the nodes. Dirty nodes may be mutated
+     in place by the evolver so the reference must be shared explicitly. */
+  Py_XINCREF((PyObject*)newVector->root);
+  Py_XINCREF((PyObject*)newVector->tail);
   PyObject_GC_Track((PyObject*)newVector);
   return newVector;
 }
@@ -737,8 +804,10 @@ static VNode* pushTail(unsigned int level, unsigned int count, VNode* parent, VN
 }
 
 static PVector* copyPVector(PVector *original) {
-  PVector *newVec = newPvec(original->count, original->shift, original->root);
+  /* Take the reference to the shared root up front since newPvec() takes
+     ownership of it (and allocates other nodes in the meantime). */
   INC_NODE_REF_COUNT(original->root);
+  PVector *newVec = newPvec(original->count, original->shift, original->root);
   memcpy(newVec->tail->items, original->tail->items, TAIL_SIZE(original) * sizeof(void*));
   incRefs((PyObject**)newVec->tail->items);
   return newVec;
@@ -953,9 +1022,9 @@ static PyObject* internalSet(PVector *self, Py_ssize_t position, PyObject *argOb
       PVector *new_pvec = newPvec(self->count, self->shift, newRoot);
 
       // Free the tail and replace it with a reference to the tail of the original vector
+      INC_NODE_REF_COUNT(self->tail);
       freeNode(new_pvec->tail);
       new_pvec->tail = self->tail;
-      INC_NODE_REF_COUNT(self->tail);
       return (PyObject*)new_pvec;
     }
   } else if (position == self->count) {
@@ -1243,14 +1312,9 @@ static PyTypeObject PVectorEvolverType = {
 };
 
 
-// Indicate that a node is "dirty" (has been updated by the evolver)
-// by setting the MSB of the refCount. This will be cleared when
-// creating a pvector from the evolver (cleaning it).
-#define DIRTY_BIT 0x80000000
-#define REF_COUNT_MASK (~DIRTY_BIT)
-#define IS_DIRTY(node) ((node)->refCount & DIRTY_BIT)
-#define SET_DIRTY(node) ((node)->refCount |= DIRTY_BIT)
-#define CLEAR_DIRTY(node) ((node)->refCount &= REF_COUNT_MASK)
+#define IS_DIRTY(node) ((node)->dirty)
+#define SET_DIRTY(node) ((node)->dirty = 1)
+#define CLEAR_DIRTY(node) ((node)->dirty = 0)
 
 
 static void cleanNodeRecursively(VNode *node, int level) {
@@ -1258,7 +1322,6 @@ static void cleanNodeRecursively(VNode *node, int level) {
 
   int i;
   CLEAR_DIRTY(node);
-  SET_NODE_REF_COUNT(node, 1);
   if(level > 0) {
     for(i = 0; i < BRANCH_FACTOR; i++) {
       VNode *nextNode = (VNode*)node->items[i];
@@ -1270,20 +1333,15 @@ static void cleanNodeRecursively(VNode *node, int level) {
 }
 
 static void cleanVector(PVector *vector) {
-  // Cleaning the vector means that all dirty indications are cleared
-  // and that the nodes that were dirty get a ref count of 1 since
-  // they are brand new. Once cleaned the vector can be released into
-  // the wild.
+  // Cleaning the vector means that all dirty indications are cleared. The
+  // nodes are reference counted like any other object so they are owned by
+  // the vector already, no reference accounting is needed here.
   if(IS_DIRTY(vector->tail)) {
     cleanNodeRecursively(vector->tail, 0);
-  } else {
-    INC_NODE_REF_COUNT(vector->tail);
   }
 
   if(IS_DIRTY(vector->root)) {
     cleanNodeRecursively(vector->root, vector->shift);
-  } else {
-    INC_NODE_REF_COUNT(vector->root);
   }
 }
 
@@ -1292,12 +1350,14 @@ static void PVectorEvolver_dealloc(PVectorEvolver *self) {
   Py_TRASHCAN_BEGIN(self, PVectorEvolver_dealloc);
 
   if(self->originalVector != self->newVector) {
+    /* Two separate vectors, each with a reference of its own. */
     cleanVector(self->newVector);
-    Py_DECREF(self->newVector);
+    Py_CLEAR(self->newVector);
   }
 
-  Py_DECREF(self->originalVector);
-  Py_DECREF(self->appendList);
+  /* A single reference is held to the (possibly shared) original vector. */
+  Py_CLEAR(self->originalVector);
+  Py_CLEAR(self->appendList);
 
   PyObject_GC_Del(self);
   Py_TRASHCAN_END;
@@ -1350,6 +1410,9 @@ static PyObject *PVectorEvolver_subscript(PVectorEvolver *self, PyObject *item) 
   return NULL;
 }
 
+/* Returns a new reference to the resulting node. Nodes that are already dirty
+   may be mutated and returned in place, in which case their reference count is
+   incremented so that the caller receives a reference of its own. */
 static VNode* doSetWithDirty(VNode* node, unsigned int level, unsigned int position, PyObject* value) {
   VNode* resultNode;
   debug("doSetWithDirty(): level == %i\n", level);
@@ -1357,13 +1420,13 @@ static VNode* doSetWithDirty(VNode* node, unsigned int level, unsigned int posit
     if(!IS_DIRTY(node)) {
       resultNode = allocNode();
       copyInsert(resultNode->items, node->items, position & BIT_MASK, value);
-      SET_NODE_REF_COUNT(resultNode, 1);
       incRefs((PyObject**)resultNode->items);
       SET_DIRTY(resultNode);
     } else {
       resultNode = node;
+      Py_INCREF(resultNode);
       Py_INCREF(value);
-      Py_DECREF(resultNode->items[position & BIT_MASK]);
+      Py_DECREF((PyObject*)resultNode->items[position & BIT_MASK]);
       resultNode->items[position & BIT_MASK] = value;
     }
   } else {
@@ -1372,16 +1435,14 @@ static VNode* doSetWithDirty(VNode* node, unsigned int level, unsigned int posit
       SET_DIRTY(resultNode);
     } else {
       resultNode = node;
-    }    
+      Py_INCREF(resultNode);
+    }
 
     Py_ssize_t index = (position >> level) & BIT_MASK;
     VNode* oldNode = (VNode*)resultNode->items[index];
-    resultNode->items[index] = doSetWithDirty(resultNode->items[index], level - SHIFT, position, value);
-
-    if(resultNode->items[index] != oldNode) {
-      // Node replaced, drop references to old node
-      DEC_NODE_REF_COUNT(oldNode);
-    }
+    resultNode->items[index] = doSetWithDirty(oldNode, level - SHIFT, position, value);
+    /* The slot now owns the new node, release the node previously held. */
+    Py_DECREF((PyObject*)oldNode);
   }
 
   return resultNode;
@@ -1461,9 +1522,11 @@ static int PVectorEvolver_set_item(PVectorEvolver *self, PyObject* item, PyObjec
 
       if(value != NULL) {
         if(position < TAIL_OFF(self->newVector)) {
-          self->newVector->root = doSetWithDirty(self->newVector->root, self->newVector->shift, position, value);
+          /* doSetWithDirty() returns a new reference which replaces (and
+             releases) the reference held by the vector. */
+          Py_SETREF(self->newVector->root, doSetWithDirty(self->newVector->root, self->newVector->shift, position, value));
         } else {
-          self->newVector->tail = doSetWithDirty(self->newVector->tail, 0, position, value);
+          Py_SETREF(self->newVector->tail, doSetWithDirty(self->newVector->tail, 0, position, value));
         }
 
         return 0;
@@ -1497,6 +1560,8 @@ static PyObject *PVectorEvolver_persistent(PVectorEvolver *self) {
   PVector *resultVector;
   if(self->newVector != self->originalVector) {
     cleanVector(self->newVector);
+    /* Nodes are reference counted and the new vector holds its own references
+       so dropping the original here is safe. */
     Py_DECREF(self->originalVector);
   }
 
@@ -1511,7 +1576,7 @@ static PyObject *PVectorEvolver_persistent(PVectorEvolver *self) {
   }
 
   initializeEvolver(self, resultVector, self->appendList);
-  Py_INCREF(resultVector);  
+  Py_INCREF(resultVector);
   return (PyObject*)resultVector;
 }
 
@@ -1579,6 +1644,9 @@ static PyObject* pyrsistent_pvectorc_moduleinit(void) {
   if (PyType_Ready(&PVectorEvolverType) < 0) {
     return NULL;
   }
+  if (PyType_Ready(&VNodeType) < 0) {
+    return NULL;
+  }
 
 
   m = PyModule_Create(&moduledef);
@@ -1591,10 +1659,12 @@ static PyObject* pyrsistent_pvectorc_moduleinit(void) {
     EMPTY_VECTOR = emptyNewPvec();
   }
 
-  nodeCache.size = 0;
+  nodeCacheSize = 0;
 
   Py_INCREF(&PVectorType);
   PyModule_AddObject(m, "PVector", (PyObject *)&PVectorType);
+  Py_INCREF(&VNodeType);
+  PyModule_AddObject(m, "VNode", (PyObject *)&VNodeType);
 
   return m;
 }

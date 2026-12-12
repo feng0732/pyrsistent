@@ -1,5 +1,12 @@
 Revision history
 ----------------
+Unreleased
+ * Fix GC handling of the native (C) pvector when many versions share most of their content. Trie
+   nodes are now first class, garbage collected objects which makes each physical node visited
+   exactly once per collection. This removes the long GC pauses previously caused by re-walking
+   shared sub trees once per version, and ensures that reference cycles involving shared elements
+   are collected instead of leaked.
+
 0.21.0, 2026-01-11
  * Drop official support for Python 3.8 and 3.9, these versions are no longer part of the test matrix.
  * Add Python 3.13 and 3.14 to test matrix and re-establish test coverage.
